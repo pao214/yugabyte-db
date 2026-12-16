@@ -24,7 +24,6 @@
 #include "catalog/pg_authid.h"
 #include "commands/copy.h"
 #include "commands/defrem.h"
-#include "commands/yb_alter_concurrently.h"
 #include "executor/executor.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
@@ -45,6 +44,7 @@
 /* YB includes */
 #include "commands/progress.h"
 #include "commands/trigger.h"
+#include "commands/yb_alter_concurrently.h"
 #include "executor/execPartition.h"
 #include "executor/ybModifyTable.h"
 #include "pg_yb_utils.h"
