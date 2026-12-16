@@ -24,6 +24,7 @@
 #include "catalog/pg_authid.h"
 #include "commands/copy.h"
 #include "commands/defrem.h"
+#include "commands/yb_alter_concurrently.h"
 #include "executor/executor.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
@@ -51,6 +52,26 @@
 #include "port/pg_bswap.h"
 
 int			yb_default_copy_from_rows_per_transaction = DEFAULT_BATCH_ROWS_PER_TRANSACTION;
+
+/*
+ * YB: a file smaller than yb_copy_from_as_ddl_min_size is loaded in one
+ * transaction, unless the statement sets ROWS_PER_TRANSACTION.
+ */
+static List *
+YbCopyFromOptions(const CopyStmt *stmt)
+{
+	ListCell   *lc;
+
+	if (!IsYugaByteEnabled() || !YbCopyFromIsKnownSmall(stmt))
+		return stmt->options;
+	foreach(lc, stmt->options)
+	{
+		if (strcmp(lfirst_node(DefElem, lc)->defname, "rows_per_transaction") == 0)
+			return stmt->options;
+	}
+	return lappend(list_copy(stmt->options),
+				   makeDefElem("rows_per_transaction", (Node *) makeInteger(0), -1));
+}
 
 /*
  *	 DoCopy executes the SQL COPY statement
@@ -385,9 +406,24 @@ DoCopy(ParseState *pstate, const CopyStmt *stmt,
 		if (XactReadOnly && !rel->rd_islocaltemp)
 			PreventCommandIfReadOnly("COPY FROM");
 
+		/*
+		 * YB: a file of at least yb_copy_from_as_ddl_min_size loads through
+		 * a shadow of the table, which takes the table's place at the end.
+		 */
+		if (IsYugaByteEnabled() && YbCopyFromRunsAsDdl(stmt))
+		{
+			table_close(rel, NoLock);
+			rel = NULL;
+			*processed = YbCopyFromConcurrently(pstate->p_sourcetext, stmt,
+												relid, stmt_location,
+												stmt_len);
+			return;
+		}
+
 		cstate = BeginCopyFrom(pstate, rel, whereClause,
 							   stmt->filename, stmt->is_program,
-							   NULL, stmt->attlist, stmt->options);
+							   NULL, stmt->attlist,
+							   YbCopyFromOptions(stmt));
 		*processed = CopyFrom(cstate);	/* copy from file to database */
 		EndCopyFrom(cstate);
 	}

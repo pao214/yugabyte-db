@@ -245,6 +245,18 @@ IsAlterTableJob(const char *origin)
 }
 
 /*
+ * A job that a statement drives (ALTER TABLE ... CONCURRENTLY, or a COPY FROM
+ * run as an online schema change): its shadow and transform are the
+ * statement's, and its own DDL is left out of DDL-transaction verification.
+ */
+static bool
+IsStatementJob(const char *origin)
+{
+	return IsAlterTableJob(origin) ||
+		strcmp(origin, YB_OSC_ORIGIN_COPY) == 0;
+}
+
+/*
  * A copy that the master reports as aborted while the job is still active was
  * aborted either by a transaction that then rolled back, which nothing will
  * move on, so the abort can be retried, or by one that is committing, which
@@ -390,7 +402,7 @@ YbOscBegin(Oid srcOid, Oid dstOid, Oid transformOid, const YbOscBeginOptions *op
 
 	if (opts == NULL)
 		opts = &manual_begin_options;
-	if (!IsAlterTableJob(opts->origin))
+	if (!IsStatementJob(opts->origin))
 		return BeginJob(srcOid, dstOid, transformOid, opts);
 
 	yb_osc_internal_ddl_depth++;
@@ -619,7 +631,7 @@ YbOscFinish(int64 jobId)
 	 * (sub)transaction aborts.
 	 */
 	YbSetObjectLockFenceJob(jobId);
-	if (!IsAlterTableJob(job.origin))
+	if (!IsStatementJob(job.origin))
 	{
 		FinishJob(jobId, &job);
 		YbSetObjectLockFenceJob(0);
@@ -747,7 +759,7 @@ AbortJob(int64 jobId, const YbOscJob *fetched)
 
 	YbOscSetStatus(jobId, YB_OSC_STATUS_ABORTED);
 
-	if (IsAlterTableJob(job.origin))
+	if (IsStatementJob(job.origin))
 	{
 		/* The transform is no longer that of an active job once this is seen. */
 		CommandCounterIncrement();
@@ -767,7 +779,7 @@ YbOscAbort(int64 jobId)
 	 * (sub)transaction aborts.
 	 */
 	YbSetObjectLockFenceJob(jobId);
-	if (!IsAlterTableJob(job.origin))
+	if (!IsStatementJob(job.origin))
 	{
 		AbortJob(jobId, &job);
 		YbSetObjectLockFenceJob(0);

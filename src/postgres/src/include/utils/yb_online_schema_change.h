@@ -42,6 +42,7 @@
 /* Values stored in pg_yb_online_schema_change.origin. */
 #define YB_OSC_ORIGIN_MANUAL			"manual"
 #define YB_OSC_ORIGIN_ALTER_TABLE		"alter_table"
+#define YB_OSC_ORIGIN_COPY				"copy"
 
 /* Values stored in pg_yb_online_schema_change.cutover_mode. */
 #define YB_OSC_CUTOVER_MODE_RENAME		"rename"

@@ -10586,6 +10586,137 @@ TEST_F(PgMiniOnlineSchemaChangeTest, AlterConcurrentlyConcurrentDml) {
       "SELECT count(*) FROM pg_class WHERE relname LIKE 'yb_osc%'")), 0);
 }
 
+namespace {
+
+// Writes rows id,n for id in [first, last] and returns the file's path.
+std::string WriteCopyFile(const std::string& name, int first, int last) {
+  const auto path = JoinPathSegments(GetTestDataDirectory(), name);
+  std::ofstream out(path);
+  for (int i = first; i <= last; ++i) {
+    out << i << "," << i * 3 << "\n";
+  }
+  return path;
+}
+
+Status CreateCopyTable(PGConn* conn, int num_rows) {
+  RETURN_NOT_OK(conn->Execute(
+      "CREATE TABLE t (id INT PRIMARY KEY, v TEXT DEFAULT 'dflt', n INT) SPLIT INTO 3 TABLETS"));
+  RETURN_NOT_OK(conn->Execute("CREATE INDEX t_n ON t (n)"));
+  return conn->ExecuteFormat(
+      "INSERT INTO t SELECT i, 'v' || i, i * 3 FROM generate_series(1, $0) AS i", num_rows);
+}
+
+} // namespace
+
+// A COPY FROM a file at least yb_copy_from_as_ddl_min_size large loads through a shadow, which
+// takes the table's place at the end: the table has its old rows and the file's, an omitted
+// column gets its default, and the index has every row.
+TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlLoadsAndSwaps) {
+  constexpr int kOldRows = 1000;
+  constexpr int kFileRows = 20000;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateCopyTable(&conn, kOldRows));
+  const auto oid_before = ASSERT_RESULT(conn.FetchRow<PGOid>("SELECT 't'::regclass::oid"));
+  const auto path = WriteCopyFile("big.csv", kOldRows + 1, kOldRows + kFileRows);
+
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 64"));  // 64 kB
+  ASSERT_OK(conn.ExecuteFormat("COPY t (id, n) FROM '$0' WITH (FORMAT csv)", path));
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<PGOid>("SELECT 't'::regclass::oid")), oid_before);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")),
+            kOldRows + kFileRows);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT count(*) FROM t WHERE id > $0 AND v = 'dflt' AND n = id * 3", kOldRows))),
+      kFileRows);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM t WHERE id <= 1000 AND v = 'v' || id")), kOldRows);
+  ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(n) FROM t WHERE n > 0")),
+            kOldRows + kFileRows);
+  ASSERT_RESULT(conn.Fetch("SELECT yb_index_check('t_n'::regclass)"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>(
+      "SELECT origin || '/' || status FROM pg_yb_online_schema_change "
+      "ORDER BY job_id DESC LIMIT 1")), "copy/finished");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_class WHERE relname LIKE 'yb_osc%'")), 0);
+}
+
+// A duplicate key in the file fails the COPY as a whole: the table keeps exactly its old rows.
+TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlDuplicateKeyRollsBack) {
+  constexpr int kOldRows = 1000;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateCopyTable(&conn, kOldRows));
+  // The file's last row, id 1000, is the source's.
+  const auto path = WriteCopyFile("dup.csv", -20000, kOldRows);
+
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 64"));
+  auto status = conn.ExecuteFormat("COPY t (id, n) FROM '$0' WITH (FORMAT csv)", path);
+  ASSERT_NOK(status);
+  LOG(INFO) << "COPY failed as expected: " << status;
+  ASSERT_STR_CONTAINS(status.ToString(), "duplicate key");
+
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), kOldRows);
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_class WHERE relname LIKE 'yb_osc%'")), 0);
+}
+
+// Writes to the table while the COPY runs are replayed onto the shadow, so none is lost at the
+// swap.
+TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlConcurrentDml) {
+  constexpr int kOldRows = 2000;
+  constexpr int kFileRows = 50000;
+  constexpr int kThreads = 4;
+  constexpr int kDmlBase = 1000000;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateCopyTable(&conn, kOldRows));
+  const auto path = WriteCopyFile("conc.csv", kOldRows + 1, kOldRows + kFileRows);
+
+  TestThreadHolder thread_holder;
+  std::atomic<int> inserted{0};
+  for (int t = 0; t < kThreads; ++t) {
+    thread_holder.AddThreadFunctor([this, t, &inserted, &stop = thread_holder.stop_flag()] {
+      auto dml_conn = ASSERT_RESULT(Connect());
+      for (int i = 0; !stop.load(std::memory_order_acquire); ++i) {
+        const auto id = kDmlBase + t * 1000000 + i;
+        if (dml_conn.ExecuteFormat("INSERT INTO t VALUES ($0, 'dml', $0)", id).ok()) {
+          ++inserted;
+        }
+        WARN_NOT_OK(dml_conn.ExecuteFormat(
+            "UPDATE t SET v = 'upd' WHERE id = $0", 1 + (i % kOldRows)), "update");
+      }
+    });
+  }
+
+  SleepFor(MonoDelta::FromMilliseconds(300 * kTimeMultiplier));
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 64"));
+  ASSERT_OK(conn.ExecuteFormat("COPY t (id, n) FROM '$0' WITH (FORMAT csv)", path));
+  SleepFor(MonoDelta::FromMilliseconds(300 * kTimeMultiplier));
+  thread_holder.Stop();
+
+  LOG(INFO) << "Rows inserted by concurrent DML: " << inserted.load();
+  ASSERT_GT(inserted.load(), 0);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")),
+            kOldRows + kFileRows + inserted.load());
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
+      "SELECT count(*) FROM t WHERE id >= $0", kDmlBase))), inserted.load());
+  ASSERT_RESULT(conn.Fetch("SELECT yb_index_check('t_n'::regclass)"));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+}
+
+// A file under the threshold loads into the table itself, in one transaction: no job.
+TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlSmallFileNoJob) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(CreateCopyTable(&conn, 10));
+  const auto path = WriteCopyFile("small.csv", 11, 110);
+
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 1024"));  // 1 MB
+  ASSERT_OK(conn.ExecuteFormat("COPY t (id, n) FROM '$0' WITH (FORMAT csv)", path));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), 110);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_yb_online_schema_change")), 0);
+}
+
 TEST_F(PgMiniOnlineSchemaChangeTest, AlterConcurrentlyNoRewriteFallback) {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)"));

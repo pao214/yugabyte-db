@@ -35,6 +35,7 @@ extern bool yb_enable_alter_table_concurrently;
 extern int	yb_alter_table_concurrently_poll_interval_ms;
 extern bool yb_osc_keep_old_table;
 extern bool yb_test_fail_osc_cutover;
+extern int	yb_copy_from_as_ddl_min_size;
 
 /*
  * What phase 2 of an ALTER TABLE decided for its main relation, recorded
@@ -76,6 +77,12 @@ extern void YbAlterTableConcurrently(AlterTableStmt *stmt, Oid relid,
  * the whole transaction back and leaves the job active for a retry.
  */
 extern void YbOscCutover(Oid srcOid, Oid dstOid, int64 jobId, const char *query);
+
+extern bool YbCopyFromRunsAsDdl(const CopyStmt *stmt);
+extern bool YbCopyFromIsKnownSmall(const CopyStmt *stmt);
+extern uint64 YbCopyFromConcurrently(const char *queryString,
+									 const CopyStmt *stmt, Oid relid,
+									 int stmt_location, int stmt_len);
 
 /* Phase 3 of the cutover's ALTER TABLE; see YbOscCutover. */
 extern void YbOscSwapWithShadow(Oid relid, Oid shadowOid);

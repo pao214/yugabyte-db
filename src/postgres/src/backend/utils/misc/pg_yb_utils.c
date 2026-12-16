@@ -92,6 +92,7 @@
 #include "catalog/yb_type.h"
 #include "commands/async.h"
 #include "commands/dbcommands.h"
+#include "commands/yb_alter_concurrently.h"
 #include "commands/defrem.h"
 #include "commands/prepare.h"
 #include "commands/trigger.h"
@@ -5020,6 +5021,20 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					is_ddl = false;
 				break;
 			}
+
+		case T_CopyStmt:
+			/*
+			 * A COPY FROM of a large file replaces the table's storage at its
+			 * end; see YbCopyFromConcurrently.
+			 */
+			if (is_top_level && YbCopyFromRunsAsDdl(castNode(CopyStmt, parsetree)))
+			{
+				is_breaking_change = false;
+				is_version_increment = true;
+			}
+			else
+				is_ddl = false;
+			break;
 
 		default:
 			/* Not a DDL operation. */

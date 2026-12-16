@@ -58,6 +58,8 @@
 
 #include "postgres.h"
 
+#include <sys/stat.h>
+
 #include "access/attmap.h"
 #include "access/genam.h"
 #include "access/htup_details.h"
@@ -79,6 +81,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
+#include "commands/copy.h"
 #include "commands/event_trigger.h"
 #include "commands/repack.h"
 #include "commands/tablecmds.h"
@@ -95,6 +98,7 @@
 #include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_func.h"
+#include "parser/parse_relation.h"
 #include "parser/parse_utilcmd.h"
 #include "parser/parser.h"
 #include "pg_yb_utils.h"
@@ -120,6 +124,7 @@ bool		yb_enable_alter_table_concurrently = true;
 int			yb_alter_table_concurrently_poll_interval_ms = 100;
 bool		yb_osc_keep_old_table = false;
 bool		yb_test_fail_osc_cutover = false;
+int			yb_copy_from_as_ddl_min_size = -1;
 
 #define YB_OSC_SHADOW_NAME_PREFIX		"yb_osc_shadow_"
 #define YB_OSC_TRANSFORM_NAME_PREFIX	"yb_osc_xf_"
@@ -526,7 +531,8 @@ AppendCheckConstraints(Relation srcRel, Relation pgConstraint,
  */
 static CreateStmt *
 BuildShadowCreateStmt(Relation srcRel, const char *nspName,
-					  const char *shadowName, List **placeholders)
+					  const char *shadowName, bool withDefaults,
+					  List **placeholders)
 {
 	TupleDesc	desc = RelationGetDescr(srcRel);
 	CreateStmt *stmt = makeNode(CreateStmt);
@@ -565,6 +571,9 @@ BuildShadowCreateStmt(Relation srcRel, const char *nspName,
 								attr->atttypmod, attr->attcollation);
 			col->is_not_null = attr->attnotnull;
 			col->storage = attr->attstorage;
+			/* A COPY into the shadow fills omitted columns as the source would. */
+			if (withDefaults && attr->atthasdef)
+				col->cooked_default = build_column_default(srcRel, attr->attnum);
 			for (int dim = 0; dim < attr->attndims; dim++)
 				col->typeName->arrayBounds =
 					lappend(col->typeName->arrayBounds, makeInteger(-1));
@@ -586,11 +595,11 @@ BuildShadowCreateStmt(Relation srcRel, const char *nspName,
 
 static Oid
 CreateShadow(Relation srcRel, const char *nspName, const char *shadowName,
-			 const AlterTableUtilityContext *context)
+			 const AlterTableUtilityContext *context, bool withDefaults)
 {
 	List	   *placeholders = NIL;
 	CreateStmt *stmt = BuildShadowCreateStmt(srcRel, nspName, shadowName,
-											 &placeholders);
+											 withDefaults, &placeholders);
 	ObjectAddress address;
 	Oid			shadowOid;
 
@@ -1480,7 +1489,8 @@ PrepareShadow(Relation rel, AlterTableStmt *stmt,
 
 	DropOrphanShadow(rel, shadowName);
 
-	shadowOid = CreateShadow(rel, nspName, shadowName, context);
+	shadowOid = CreateShadow(rel, nspName, shadowName, context,
+							 false /* withDefaults */ );
 	indexPairs = CloneIndexes(rel, shadowOid);
 	shadowCmds = CmdsForShadow(stmt->cmds, RelationGetNamespace(rel), indexPairs);
 	table_close(rel, NoLock);
@@ -1631,25 +1641,10 @@ YbAlterTableConcurrently(AlterTableStmt *stmt, Oid relid, LOCKMODE lockmode,
 	UnlockRelationIdForSession(&lockrelid, lockmode);
 }
 
-void
-YbOscCutover(Oid srcOid, Oid dstOid, int64 jobId, const char *query)
+static void
+DropJobTransform(int64 jobId)
 {
-	AlterTableStmt *atstmt = ParseJobStatement(jobId, query);
-	Oid			namedOid;
 	YbOscJob	job;
-
-	/*
-	 * The source is known by OID; the statement's table name is only checked
-	 * against it, since the text was written under the driver's search_path.
-	 */
-	namedOid = RangeVarGetRelid(atstmt->relation, NoLock, true /* missing_ok */ );
-	if (OidIsValid(namedOid) && namedOid != srcOid)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("the ALTER TABLE statement of online schema change job %lld names table \"%s\", not the job's source table \"%s\"",
-						(long long) jobId, atstmt->relation->relname,
-						get_rel_name(srcOid)),
-				 errhint("Set search_path so that the name resolves to the source table.")));
 
 	/*
 	 * The transform depends on the shadow's row type and would block the
@@ -1668,6 +1663,44 @@ YbOscCutover(Oid srcOid, Oid dstOid, int64 jobId, const char *query)
 		performDeletion(&object, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
 		CommandCounterIncrement();
 	}
+}
+
+void
+YbOscCutover(Oid srcOid, Oid dstOid, int64 jobId, const char *query)
+{
+	AlterTableStmt *atstmt;
+	Oid			namedOid;
+	YbOscJob	job;
+
+	/*
+	 * A COPY job changes no schema: the shadow holds the source's rows and
+	 * the loaded ones, so the source just takes its storage.
+	 */
+	if (YbOscFetchJob(jobId, &job) &&
+		strcmp(job.origin, YB_OSC_ORIGIN_COPY) == 0)
+	{
+		DropJobTransform(jobId);
+		YbOscSwapWithShadow(srcOid, dstOid);
+		YbInvalidateTableCacheForAlteredTables();
+		return;
+	}
+
+	atstmt = ParseJobStatement(jobId, query);
+
+	/*
+	 * The source is known by OID; the statement's table name is only checked
+	 * against it, since the text was written under the driver's search_path.
+	 */
+	namedOid = RangeVarGetRelid(atstmt->relation, NoLock, true /* missing_ok */ );
+	if (OidIsValid(namedOid) && namedOid != srcOid)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("the ALTER TABLE statement of online schema change job %lld names table \"%s\", not the job's source table \"%s\"",
+						(long long) jobId, atstmt->relation->relname,
+						get_rel_name(srcOid)),
+				 errhint("Set search_path so that the name resolves to the source table.")));
+
+	DropJobTransform(jobId);
 
 	RunAlterTable(srcOid, atstmt->cmds, atstmt->relation->inh, query,
 				  NULL /* outer */ , NULL /* capture */ , dstOid);
@@ -2008,4 +2041,317 @@ YbOscSwapWithShadow(Oid sourceOid, Oid shadowOid)
 	/* Have the adopted table's pggate cache entry dropped after the DDL. */
 	YbTrackAlteredTableId(sourceOid);
 	CommandCounterIncrement();
+}
+
+/*
+ * COPY FROM as an online schema change
+ * ------------------------------------
+ *
+ * A COPY FROM a large file loads it into a shadow of the table instead of the
+ * table itself, and the shadow takes the table's place when the COPY ends:
+ *
+ *   1. Create the shadow, with the source's columns, defaults, constraints
+ *      and indexes, and an identity transform, as ALTER TABLE ...
+ *      CONCURRENTLY does with no subcommands.
+ *   2. Begin the job: the master copies the source's rows into the shadow,
+ *      and capture triggers replay concurrent writes on the source.
+ *   3. Wait for that copy, then load the file into the shadow with
+ *      non-transactional writes, in one pass.  Loading after the copy lets a
+ *      duplicate key in the file meet the source row it duplicates.
+ *   4. Cut over: the source takes the shadow's storage (YbOscSwapWithShadow).
+ *
+ * The file's rows never go through a distributed transaction, so they write
+ * no intents, and the COPY is still all or nothing: an error before the
+ * cutover drops the shadow, and the source never saw a row of the file.
+ * What it costs is a copy of every row the table already has.
+ */
+
+/*
+ * The size in bytes of the file a COPY FROM reads, or -1 if it is not known
+ * before reading it: STDIN, a program, or a file that is not a regular file.
+ */
+static int64
+YbCopyFromInputBytes(const CopyStmt *stmt)
+{
+	struct stat st;
+
+	if (!stmt->is_from || stmt->filename == NULL || stmt->is_program)
+		return -1;
+	if (stat(stmt->filename, &st) != 0 || !S_ISREG(st.st_mode))
+		return -1;
+	return (int64) st.st_size;
+}
+
+static int64
+YbCopyFromAsDdlMinBytes(void)
+{
+	return yb_copy_from_as_ddl_min_size < 0 ? -1 :
+		(int64) yb_copy_from_as_ddl_min_size * 1024;
+}
+
+/*
+ * Whether this COPY FROM runs as an online schema change.  YbGetDdlMode asks,
+ * to run the statement as a DDL, and so does DoCopy, to pick the path.
+ */
+bool
+YbCopyFromRunsAsDdl(const CopyStmt *stmt)
+{
+	int64		minBytes = YbCopyFromAsDdlMinBytes();
+	int64		bytes;
+
+	if (minBytes < 0 || !stmt->is_from || stmt->relation == NULL ||
+		stmt->whereClause != NULL || IsTransactionBlock() ||
+		!YBIsDdlTransactionBlockEnabled() ||
+		stmt->relation->relpersistence == RELPERSISTENCE_TEMP)
+		return false;
+
+	bytes = YbCopyFromInputBytes(stmt);
+	return bytes >= 0 && bytes >= minBytes;
+}
+
+/*
+ * Whether this COPY FROM is known to read less than the threshold, and so
+ * runs in one transaction instead of batches.
+ */
+bool
+YbCopyFromIsKnownSmall(const CopyStmt *stmt)
+{
+	int64		minBytes = YbCopyFromAsDdlMinBytes();
+	int64		bytes = YbCopyFromInputBytes(stmt);
+
+	return minBytes >= 0 && bytes >= 0 && bytes < minBytes;
+}
+
+/*
+ * What the shadow cannot reproduce.  The load fires no trigger or rule and
+ * checks no foreign key, since the shadow has none; it applies no row-level
+ * security; and an identity or generated column would need the source's
+ * sequence or expression, which the job's checks refuse on the shadow.
+ */
+static void
+CheckCopySourceEligible(Relation rel)
+{
+	const char *relname = RelationGetRelationName(rel);
+	TupleDesc	desc = RelationGetDescr(rel);
+	YbcTableProperties props;
+
+#define REFUSE(what) \
+	ereport(ERROR, \
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
+			 errmsg("COPY FROM as an online schema change is not supported on table \"%s\": %s", \
+					relname, what), \
+			 errhint("Raise yb_copy_from_as_ddl_min_size above the size of the file, or set it to -1.")))
+
+	if (rel->rd_rel->relkind != RELKIND_RELATION)
+		REFUSE("it is not a plain table");
+	if (!IsYBRelation(rel) || IsSystemRelation(rel))
+		REFUSE("it is not a user table stored in DocDB");
+	if (rel->rd_rel->relispartition || rel->rd_rel->relhassubclass ||
+		has_superclass(RelationGetRelid(rel)) ||
+		OidIsValid(rel->rd_rel->reloftype))
+		REFUSE("it is a partition, has inheritance parents or children, or is typed");
+	if (rel->trigdesc != NULL || rel->rd_rel->relhasrules)
+		REFUSE("it has triggers or rules");
+	if (RelationGetFKeyList(rel) != NIL)
+		REFUSE("it has foreign keys");
+	if (rel->rd_rel->relrowsecurity)
+		REFUSE("it has row-level security enabled");
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+
+		if (!attr->attisdropped && (attr->attidentity || attr->attgenerated))
+			REFUSE("it has an identity or generated column");
+	}
+
+	props = YbGetTableProperties(rel);
+	if (props->is_colocated || OidIsValid(props->tablegroup_oid))
+		REFUSE("it is colocated");
+
+	/* The check ALTER TABLE makes: the cutover replaces the table's storage. */
+	if (!object_ownercheck(RelationRelationId, RelationGetRelid(rel), GetUserId()) &&
+		!IsYbDbAdminUser(GetUserId()))
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, relname);
+#undef REFUSE
+}
+
+/*
+ * Step 3's load: COPY the file into the shadow in one pass, without a
+ * distributed transaction.  The job's writes pass its fence, which keeps
+ * other writers off the shadow.
+ */
+static uint64
+LoadShadow(const char *queryString, const CopyStmt *stmt, Oid shadowOid,
+		   int64 jobId)
+{
+	ParseState *pstate = make_parsestate(NULL);
+	List	   *options = NIL;
+	ListCell   *lc;
+	CopyFromState cstate;
+	Relation	shadowRel;
+	uint64		processed;
+
+	pstate->p_sourcetext = queryString;
+
+	/* No batches: there is no transaction to bound. */
+	foreach(lc, stmt->options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (strcmp(def->defname, "rows_per_transaction") != 0)
+			options = lappend(options, def);
+	}
+	options = lappend(options,
+					  makeDefElem("rows_per_transaction",
+								  (Node *) makeInteger(0), -1));
+
+	set_config_option("yb_disable_transactional_writes", "true",
+					  PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL,
+					  true /* changeVal */ , 0 /* elevel */ ,
+					  false /* is_reload */ );
+
+	PushActiveSnapshot(GetTransactionSnapshot());
+	YbSetObjectLockFenceJob(jobId);
+	shadowRel = table_open(shadowOid, RowExclusiveLock);
+	/* CopyFrom runs over the range table DoCopy would have built. */
+	addRangeTableEntryForRelation(pstate, shadowRel, RowExclusiveLock,
+								  NULL /* alias */ , false /* inh */ ,
+								  false /* inFromCl */ )->p_perminfo->requiredPerms = ACL_INSERT;
+
+	cstate = BeginCopyFrom(pstate, shadowRel, NULL /* whereClause */ ,
+						   stmt->filename, false /* is_program */ ,
+						   NULL /* data_source_cb */ , stmt->attlist, options);
+	processed = CopyFrom(cstate);
+	EndCopyFrom(cstate);
+
+	table_close(shadowRel, NoLock);
+	YbSetObjectLockFenceJob(0);
+	PopActiveSnapshot();
+	free_parsestate(pstate);
+	return processed;
+}
+
+/*
+ * Run COPY FROM as an online schema change (see above).  The caller has
+ * checked permissions on relid and holds RowExclusiveLock on it, with the
+ * relation closed: this commits transactions of its own.
+ */
+uint64
+YbCopyFromConcurrently(const char *queryString, const CopyStmt *stmt,
+					   Oid relid, int stmt_location, int stmt_len)
+{
+	LOCKMODE	lockmode = ShareUpdateExclusiveLock;
+	Relation	rel;
+	LockRelId	lockrelid;
+	YbOscBeginOptions opts;
+	YbOscTxnState txn;
+	AlterTableUtilityContext atcontext;
+	PlannedStmt *pstmt = makeNode(PlannedStmt);
+	char	   *nspName;
+	Oid			shadowOid;
+	Oid			transformOid;
+	int64		jobId;
+	uint64		processed = 0;
+	ErrorData  *edata = NULL;
+
+	YbOscCheckTransactionalDdl();
+	if (!YBGetDdlUseRegularTransactionBlock())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("COPY FROM as an online schema change did not start as a DDL"),
+				 errdetail("The size of the file may have changed while the statement started.")));
+
+	/* As ALTER TABLE ... CONCURRENTLY: one job per table, no other DDL. */
+	LockRelationOid(relid, lockmode);
+	rel = table_open(relid, NoLock);
+	CheckCopySourceEligible(rel);
+	if (YbOscFindActiveJob(list_make1_oid(relid)) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("another online schema change job is in progress on table \"%s\"",
+						RelationGetRelationName(rel))));
+
+	lockrelid = rel->rd_lockInfo.lockRelId;
+	LockRelationIdForSession(&lockrelid, lockmode);
+
+	{
+		const char *text = CleanQuerytext(queryString, &stmt_location, &stmt_len);
+		MemoryContext oldcxt = MemoryContextSwitchTo(PortalContext);
+
+		opts.query = pnstrdup(text, stmt_len);
+		queryString = pstrdup(queryString);
+		MemoryContextSwitchTo(oldcxt);
+	}
+	opts.cutover_mode = YB_OSC_CUTOVER_SWAP;
+	opts.origin = YB_OSC_ORIGIN_COPY;
+
+	/* Step 1. */
+	memset(&atcontext, 0, sizeof(atcontext));
+	atcontext.pstmt = pstmt;
+	atcontext.queryString = queryString;
+	atcontext.relid = relid;
+
+	nspName = get_namespace_name(RelationGetNamespace(rel));
+	DropOrphanShadow(rel, ShadowName(relid));
+	shadowOid = CreateShadow(rel, nspName, ShadowName(relid), &atcontext,
+							 true /* withDefaults */ );
+	(void) CloneIndexes(rel, shadowOid);
+	{
+		Relation	shadowRel = table_open(shadowOid, NoLock);
+
+		transformOid = YbOscCreateTransform(rel, shadowRel, nspName,
+											TransformName(relid),
+											NIL /* newvals */ );
+		table_close(shadowRel, NoLock);
+	}
+	table_close(rel, NoLock);
+	YbOscValidateJob(relid, shadowOid, transformOid, &opts);
+
+	/* Step 2. */
+	CommitAndStartPlainTransaction(&txn);
+	jobId = BeginJob(relid, shadowOid, transformOid, &opts, &txn,
+					 &lockrelid, lockmode);
+
+	/* Step 3, in plain transactions; any error rolls the job back. */
+	CommitAndStartPlainTransaction(&txn);
+	PG_TRY();
+	{
+		char	   *errorMessage;
+
+		lockrelid.relId = shadowOid;
+		RelockSession(&lockrelid, lockmode, jobId);
+
+		if (WaitForCopy(relid, jobId, &errorMessage) != YB_TABLE_BACKFILL_SUCCEEDED)
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("COPY FROM failed while copying the rows of table \"%s\"",
+							get_rel_name(relid)),
+					 errdetail("%s", errorMessage ? errorMessage : "The copy was aborted.")));
+
+		processed = LoadShadow(queryString, stmt, shadowOid, jobId);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(PortalContext);
+		edata = CopyErrorData();
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	if (edata != NULL)
+		RollBackAndRethrow(jobId, InvalidOid, &txn, edata);
+
+	/*
+	 * Step 4, in the transaction the utility layer commits.  The load's
+	 * transaction ends first, taking yb_disable_transactional_writes with it.
+	 */
+	CommitTransactionCommand();
+	StartTransactionCommand();
+	ResumeDdlTransaction(&txn);
+	PushActiveSnapshot(GetTransactionSnapshot());
+	YbOscFinish(jobId);
+	PopActiveSnapshot();
+
+	UnlockRelationIdForSession(&lockrelid, lockmode);
+	return processed;
 }

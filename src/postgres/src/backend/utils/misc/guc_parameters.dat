@@ -3963,6 +3963,16 @@
   boot_val => 'true',
 },
 
+{ name => 'yb_copy_from_as_ddl_min_size', type => 'int', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
+  short_desc => 'Size from which a COPY FROM a file loads through a shadow of the table, as an online schema change.',
+  long_desc => 'A smaller file is loaded in one transaction. -1 turns both off.',
+  flags => 'GUC_UNIT_KB',
+  variable => 'yb_copy_from_as_ddl_min_size',
+  boot_val => '-1',
+  min => '-1',
+  max => 'INT_MAX',
+},
+
 { name => 'yb_db_history_retention_pin_mode', type => 'enum', context => 'PGC_USERSET', group => 'CUSTOM_OPTIONS',
   short_desc => 'Controls which transactions pin their read snapshot for history retention.',
   long_desc => 'A pinned read snapshot holds back the history cutoff cluster-wide, which prevents "snapshot too old" errors for long-running statements and transactions (bounded by db_history_retention_pin_max_txn_age_sec). Configure one of: (a) ddl_only: Default. Only DDL transactions publish a pin. (b) all: Both DML and DDL transactions publish a pin. (c) none: No transaction publishes a pin.',
