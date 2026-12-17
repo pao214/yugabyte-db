@@ -81,6 +81,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/copy.h"
+#include "commands/copyfrom_internal.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
 #include "commands/repack.h"
@@ -2066,6 +2067,8 @@ YbOscSwapWithShadow(Oid sourceOid, Oid shadowOid)
  * What it costs is a copy of every row the table already has.
  */
 
+static const char *CopySourceIneligibleReason(Relation rel);
+
 /*
  * The size in bytes of the file a COPY FROM reads, or -1 if it is not known
  * before reading it: STDIN, a program, or a file that is not a regular file.
@@ -2106,7 +2109,26 @@ YbCopyFromRunsAsDdl(const CopyStmt *stmt)
 		return false;
 
 	bytes = YbCopyFromInputBytes(stmt);
-	return bytes >= 0 && bytes >= minBytes;
+	if (bytes < 0 || bytes < minBytes)
+		return false;
+
+	/* A table the shadow cannot reproduce keeps the batched COPY. */
+	{
+		Oid			relid = RangeVarGetRelid(stmt->relation, AccessShareLock,
+											 true /* missing_ok */ );
+		Relation	rel;
+		const char *reason;
+
+		if (!OidIsValid(relid))
+			return false;
+		rel = table_open(relid, NoLock);
+		reason = CopySourceIneligibleReason(rel);
+		if (reason)
+			elog(DEBUG1, "COPY FROM into \"%s\" stays batched: %s",
+				 RelationGetRelationName(rel), reason);
+		table_close(rel, NoLock);
+		return reason == NULL;
+	}
 }
 
 /*
@@ -2123,57 +2145,59 @@ YbCopyFromIsKnownSmall(const CopyStmt *stmt)
 }
 
 /*
- * What the shadow cannot reproduce.  The load fires no trigger or rule and
- * checks no foreign key, since the shadow has none; it applies no row-level
- * security; and an identity or generated column would need the source's
- * sequence or expression, which the job's checks refuse on the shadow.
+ * Why this table cannot load through a shadow, or NULL if it can.  The load
+ * fires no trigger or rule and checks no foreign key, since the shadow has
+ * none; it applies no row-level security; an identity or generated column
+ * would need the source's sequence or expression, which the job's checks
+ * refuse on the shadow; and the rest are what ALTER TABLE ... CONCURRENTLY
+ * refuses (CheckSourceEligible).  The cutover replaces the table's storage,
+ * which takes the privilege of ALTER TABLE, not only INSERT.
  */
-static void
-CheckCopySourceEligible(Relation rel)
+static const char *
+CopySourceIneligibleReason(Relation rel)
 {
-	const char *relname = RelationGetRelationName(rel);
 	TupleDesc	desc = RelationGetDescr(rel);
 	YbcTableProperties props;
-
-#define REFUSE(what) \
-	ereport(ERROR, \
-			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
-			 errmsg("COPY FROM as an online schema change is not supported on table \"%s\": %s", \
-					relname, what), \
-			 errhint("Raise yb_copy_from_as_ddl_min_size above the size of the file, or set it to -1.")))
+	bool		isXrepl = false;
 
 	if (rel->rd_rel->relkind != RELKIND_RELATION)
-		REFUSE("it is not a plain table");
-	if (!IsYBRelation(rel) || IsSystemRelation(rel))
-		REFUSE("it is not a user table stored in DocDB");
+		return "it is not a plain table";
+	if (!IsYBRelation(rel) || IsSystemRelation(rel) ||
+		rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		return "it is not a user table stored in DocDB";
 	if (rel->rd_rel->relispartition || rel->rd_rel->relhassubclass ||
 		has_superclass(RelationGetRelid(rel)) ||
 		OidIsValid(rel->rd_rel->reloftype))
-		REFUSE("it is a partition, has inheritance parents or children, or is typed");
+		return "it is a partition, has inheritance parents or children, or is typed";
 	if (rel->trigdesc != NULL || rel->rd_rel->relhasrules)
-		REFUSE("it has triggers or rules");
+		return "it has triggers or rules";
 	if (RelationGetFKeyList(rel) != NIL)
-		REFUSE("it has foreign keys");
+		return "it has foreign keys";
 	if (rel->rd_rel->relrowsecurity)
-		REFUSE("it has row-level security enabled");
+		return "it has row-level security enabled";
 
 	for (int i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(desc, i);
 
 		if (!attr->attisdropped && (attr->attidentity || attr->attgenerated))
-			REFUSE("it has an identity or generated column");
+			return "it has an identity or generated column";
 	}
 
 	props = YbGetTableProperties(rel);
 	if (props->is_colocated || OidIsValid(props->tablegroup_oid))
-		REFUSE("it is colocated");
+		return "it is colocated";
 
-	/* The check ALTER TABLE makes: the cutover replaces the table's storage. */
+	HandleYBStatus(YBCIsObjectPartOfXRepl(MyDatabaseId, YbGetRelfileNodeId(rel),
+										  &isXrepl));
+	if (isXrepl)
+		return "it is part of CDC or xCluster replication";
+
 	if (!object_ownercheck(RelationRelationId, RelationGetRelid(rel), GetUserId()) &&
 		!IsYbDbAdminUser(GetUserId()))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, relname);
-#undef REFUSE
+		return "the current user does not own it";
+
+	return NULL;
 }
 
 /*
@@ -2182,8 +2206,8 @@ CheckCopySourceEligible(Relation rel)
  * other writers off the shadow.
  */
 static uint64
-LoadShadow(const char *queryString, const CopyStmt *stmt, Oid shadowOid,
-		   int64 jobId)
+LoadShadow(const char *queryString, const CopyStmt *stmt, Oid relid,
+		   Oid shadowOid, int64 jobId)
 {
 	ParseState *pstate = make_parsestate(NULL);
 	List	   *options = NIL;
@@ -2222,6 +2246,8 @@ LoadShadow(const char *queryString, const CopyStmt *stmt, Oid shadowOid,
 	cstate = BeginCopyFrom(pstate, shadowRel, NULL /* whereClause */ ,
 						   stmt->filename, false /* is_program */ ,
 						   NULL /* data_source_cb */ , stmt->attlist, options);
+	/* The CONTEXT line of an error names the table the user named. */
+	cstate->cur_relname = get_rel_name(relid);
 	processed = CopyFrom(cstate);
 	EndCopyFrom(cstate);
 
@@ -2230,6 +2256,72 @@ LoadShadow(const char *queryString, const CopyStmt *stmt, Oid shadowOid,
 	PopActiveSnapshot();
 	free_parsestate(pstate);
 	return processed;
+}
+
+/*
+ * Pairs of (shadow name, source name) for the shadow and each of its
+ * indexes, kept in PortalContext across the statement's commits.  A unique
+ * index or primary key the load violates is the shadow's, and errors name it.
+ */
+static List *
+ShadowNamePairs(Oid relid, Oid shadowOid, List *indexPairs)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(PortalContext);
+	List	   *names = list_make2(get_rel_name(shadowOid), get_rel_name(relid));
+	ListCell   *lc;
+
+	foreach(lc, indexPairs)
+	{
+		List	   *pair = (List *) lfirst(lc);
+
+		names = lappend(names, get_rel_name(lsecond_oid(pair)));
+		names = lappend(names, get_rel_name(linitial_oid(pair)));
+	}
+	MemoryContextSwitchTo(oldcxt);
+	return names;
+}
+
+static char *
+ReplaceQuotedName(char *text, const char *from, const char *to)
+{
+	StringInfoData buf;
+	char	   *quotedFrom;
+	char	   *hit;
+
+	if (text == NULL)
+		return NULL;
+	quotedFrom = psprintf("\"%s\"", from);
+	if (strstr(text, quotedFrom) == NULL)
+		return text;
+
+	initStringInfo(&buf);
+	while ((hit = strstr(text, quotedFrom)) != NULL)
+	{
+		appendBinaryStringInfo(&buf, text, hit - text);
+		appendStringInfo(&buf, "\"%s\"", to);
+		text = hit + strlen(quotedFrom);
+	}
+	appendStringInfoString(&buf, text);
+	return buf.data;
+}
+
+/* Put the source's names where an error names the shadow or its indexes. */
+static void
+MapShadowNames(ErrorData *edata, List *namePairs)
+{
+	for (int i = 0; i + 1 < list_length(namePairs); i += 2)
+	{
+		const char *from = list_nth(namePairs, i);
+		const char *to = list_nth(namePairs, i + 1);
+
+		edata->message = ReplaceQuotedName(edata->message, from, to);
+		edata->detail = ReplaceQuotedName(edata->detail, from, to);
+		edata->context = ReplaceQuotedName(edata->context, from, to);
+		if (edata->constraint_name && strcmp(edata->constraint_name, from) == 0)
+			edata->constraint_name = pstrdup(to);
+		if (edata->table_name && strcmp(edata->table_name, from) == 0)
+			edata->table_name = pstrdup(to);
+	}
 }
 
 /*
@@ -2254,6 +2346,7 @@ YbCopyFromConcurrently(const char *queryString, const CopyStmt *stmt,
 	int64		jobId;
 	uint64		processed = 0;
 	ErrorData  *edata = NULL;
+	List	   *namePairs;
 
 	YbOscCheckTransactionalDdl();
 	if (!YBGetDdlUseRegularTransactionBlock())
@@ -2265,7 +2358,16 @@ YbCopyFromConcurrently(const char *queryString, const CopyStmt *stmt,
 	/* As ALTER TABLE ... CONCURRENTLY: one job per table, no other DDL. */
 	LockRelationOid(relid, lockmode);
 	rel = table_open(relid, NoLock);
-	CheckCopySourceEligible(rel);
+	{
+		const char *reason = CopySourceIneligibleReason(rel);
+
+		if (reason)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("COPY FROM into table \"%s\" cannot load through a shadow: %s",
+							RelationGetRelationName(rel), reason),
+					 errdetail("The table changed while the statement started.")));
+	}
 	if (YbOscFindActiveJob(list_make1_oid(relid)) != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
@@ -2296,7 +2398,7 @@ YbCopyFromConcurrently(const char *queryString, const CopyStmt *stmt,
 	DropOrphanShadow(rel, ShadowName(relid));
 	shadowOid = CreateShadow(rel, nspName, ShadowName(relid), &atcontext,
 							 true /* withDefaults */ );
-	(void) CloneIndexes(rel, shadowOid);
+	namePairs = ShadowNamePairs(relid, shadowOid, CloneIndexes(rel, shadowOid));
 	{
 		Relation	shadowRel = table_open(shadowOid, NoLock);
 
@@ -2328,8 +2430,6 @@ YbCopyFromConcurrently(const char *queryString, const CopyStmt *stmt,
 					 errmsg("COPY FROM failed while copying the rows of table \"%s\"",
 							get_rel_name(relid)),
 					 errdetail("%s", errorMessage ? errorMessage : "The copy was aborted.")));
-
-		processed = LoadShadow(queryString, stmt, shadowOid, jobId);
 	}
 	PG_CATCH();
 	{
@@ -2340,6 +2440,31 @@ YbCopyFromConcurrently(const char *queryString, const CopyStmt *stmt,
 	PG_END_TRY();
 	if (edata != NULL)
 		RollBackAndRethrow(jobId, InvalidOid, &txn, edata);
+
+	/*
+	 * The load gets a transaction of its own.  pggate sends writes without a
+	 * distributed transaction only while the transaction has none, and the
+	 * strong lock RelockSession just took gave this one a distributed
+	 * transaction.
+	 */
+	CommitTransactionCommand();
+	StartTransactionCommand();
+	PG_TRY();
+	{
+		processed = LoadShadow(queryString, stmt, relid, shadowOid, jobId);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(PortalContext);
+		edata = CopyErrorData();
+		FlushErrorState();
+	}
+	PG_END_TRY();
+	if (edata != NULL)
+	{
+		MapShadowNames(edata, namePairs);
+		RollBackAndRethrow(jobId, InvalidOid, &txn, edata);
+	}
 
 	/*
 	 * Step 4, in the transaction the utility layer commits.  The load's

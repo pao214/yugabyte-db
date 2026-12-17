@@ -10598,6 +10598,28 @@ std::string WriteCopyFile(const std::string& name, int first, int last) {
   return path;
 }
 
+// Entries in the memtables of the intents DB (or the regular DB) of the leader tablets of the DocDB
+// table named table_name, plus its SST files. Writing an intent and removing it after commit both
+// add entries, so a load that wrote intents leaves a count above zero.
+Result<uint64_t> DbEntries(MiniCluster* cluster, const std::string& table_name, bool intents) {
+  uint64_t total = 0;
+  const auto peers = VERIFY_RESULT(
+      ListTabletPeersForTableName(cluster, table_name, ListPeersFilter::kLeaders));
+  SCHECK(!peers.empty(), IllegalState, Format("No leader tablets for $0", table_name));
+  for (const auto& peer : peers) {
+    auto tablet = VERIFY_RESULT(peer->shared_tablet());
+    auto* db = intents ? tablet->intents_db() : tablet->regular_db();
+    for (const auto* property : {&rocksdb::DB::Properties::kNumEntriesActiveMemTable,
+                                 &rocksdb::DB::Properties::kNumEntriesImmMemTables}) {
+      uint64_t value = 0;
+      SCHECK(db->GetIntProperty(*property, &value), IllegalState, *property);
+      total += value;
+    }
+    total += db->GetCurrentVersionNumSSTFiles();
+  }
+  return total;
+}
+
 Status CreateCopyTable(PGConn* conn, int num_rows) {
   RETURN_NOT_OK(conn->Execute(
       "CREATE TABLE t (id INT PRIMARY KEY, v TEXT DEFAULT 'dflt', n INT) SPLIT INTO 3 TABLETS"));
@@ -10654,6 +10676,9 @@ TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlDuplicateKeyRollsBack) {
   ASSERT_NOK(status);
   LOG(INFO) << "COPY failed as expected: " << status;
   ASSERT_STR_CONTAINS(status.ToString(), "duplicate key");
+  // The error names the table's own primary key, not the shadow's.
+  ASSERT_STR_CONTAINS(status.ToString(), "\"t_pkey\"");
+  ASSERT_STR_NOT_CONTAINS(status.ToString(), "yb_osc");
 
   ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), kOldRows);
   ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "aborted");
@@ -10702,6 +10727,79 @@ TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlConcurrentDml) {
       "SELECT count(*) FROM t WHERE id >= $0", kDmlBase))), inserted.load());
   ASSERT_RESULT(conn.Fetch("SELECT yb_index_check('t_n'::regclass)"));
   ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+}
+
+// The file's rows reach the table's tablets without the intents DB. A COPY of the same file into
+// a table of the same shape in one transaction does leave entries there, so the check can fail.
+TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlWritesNoIntents) {
+  constexpr int kFileRows = 20000;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (id INT PRIMARY KEY, n INT) SPLIT INTO 3 TABLETS"));
+  ASSERT_OK(conn.Execute("CREATE TABLE u (id INT PRIMARY KEY, n INT) SPLIT INTO 3 TABLETS"));
+  const auto path = WriteCopyFile("intents.csv", 1, kFileRows);
+
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 64"));  // 64 kB
+  ASSERT_OK(conn.ExecuteFormat("COPY t FROM '$0' WITH (FORMAT csv)", path));
+  ASSERT_EQ(ASSERT_RESULT(LatestOnlineSchemaChangeJobStatus(&conn)), "finished");
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 1048576"));  // 1 GB: one transaction
+  ASSERT_OK(conn.ExecuteFormat("COPY u FROM '$0' WITH (FORMAT csv)", path));
+
+  const auto t_intents = ASSERT_RESULT(DbEntries(cluster_.get(), "t", true /* intents */));
+  const auto t_regular = ASSERT_RESULT(DbEntries(cluster_.get(), "t", false /* intents */));
+  const auto u_intents = ASSERT_RESULT(DbEntries(cluster_.get(), "u", true /* intents */));
+  LOG(INFO) << "DB entries: t intents " << t_intents << ", t regular " << t_regular
+            << ", u intents " << u_intents;
+  ASSERT_EQ(t_intents, 0);
+  ASSERT_GE(t_regular, kFileRows);
+  ASSERT_GE(u_intents, kFileRows);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), kFileRows);
+}
+
+// yb_copy_from_as_ddl_min_size = -1 keeps the batched COPY: a bad row in the third batch leaves
+// the first two batches loaded. A file under the threshold loads in one transaction instead, so the
+// same bad row leaves nothing.
+TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlOffKeepsBatches) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)"));
+  auto path = WriteCopyFile("batches.csv", 1, 2500);
+  {
+    std::ofstream out(path, std::ios::app);
+    out << "not_a_number,1\n";
+  }
+  ASSERT_OK(conn.Execute("SET yb_default_copy_from_rows_per_transaction = 1000"));
+
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = -1"));
+  ASSERT_NOK(conn.ExecuteFormat("COPY t FROM '$0' WITH (FORMAT csv)", path));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), 2000);
+
+  ASSERT_OK(conn.Execute("TRUNCATE t"));
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 1024"));  // 1 MB
+  ASSERT_NOK(conn.ExecuteFormat("COPY t FROM '$0' WITH (FORMAT csv)", path));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), 0);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_yb_online_schema_change")), 0);
+}
+
+// A table the shadow cannot reproduce, here one with a trigger, loads a large file with the
+// batched COPY, as without the setting, and fires the trigger for every row.
+TEST_F(PgMiniOnlineSchemaChangeTest, CopyAsDdlIneligibleTableStaysBatched) {
+  constexpr int kFileRows = 20000;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE fired (id INT)"));
+  ASSERT_OK(conn.Execute(
+      "CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS "
+      "$$ BEGIN INSERT INTO fired VALUES (NEW.id); RETURN NEW; END $$"));
+  ASSERT_OK(conn.Execute(
+      "CREATE TRIGGER t_note AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION note()"));
+  const auto path = WriteCopyFile("trigger.csv", 1, kFileRows);
+
+  ASSERT_OK(conn.Execute("SET yb_copy_from_as_ddl_min_size = 64"));  // 64 kB
+  ASSERT_OK(conn.ExecuteFormat("COPY t FROM '$0' WITH (FORMAT csv)", path));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM t")), kFileRows);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM fired")), kFileRows);
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT count(*) FROM pg_yb_online_schema_change")), 0);
 }
 
 // A file under the threshold loads into the table itself, in one transaction: no job.

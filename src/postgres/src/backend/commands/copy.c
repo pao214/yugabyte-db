@@ -407,10 +407,12 @@ DoCopy(ParseState *pstate, const CopyStmt *stmt,
 			PreventCommandIfReadOnly("COPY FROM");
 
 		/*
-		 * YB: a file of at least yb_copy_from_as_ddl_min_size loads through
-		 * a shadow of the table, which takes the table's place at the end.
+		 * YB: YbGetDdlMode ran this COPY as a DDL (YbCopyFromRunsAsDdl): it
+		 * loads through a shadow of the table, which takes the table's place
+		 * at the end.
 		 */
-		if (IsYugaByteEnabled() && YbCopyFromRunsAsDdl(stmt))
+		if (IsYugaByteEnabled() && YBIsCurrentStmtDdl() &&
+			YBGetCurrentStmtDdlNodeTag() == T_CopyStmt)
 		{
 			table_close(rel, NoLock);
 			rel = NULL;
